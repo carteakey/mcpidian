@@ -1,0 +1,26 @@
+[project]
+name = "vault-mcp"
+version = "0.1.0"
+description = "Generalized git-backed Obsidian vault MCP server (FastMCP Streamable HTTP and stdio)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastmcp>=4.2,<5",
+    "pyyaml>=6",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+]
+
+[project.scripts]
+vault-mcp = "vault_mcp.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vault_mcp"]

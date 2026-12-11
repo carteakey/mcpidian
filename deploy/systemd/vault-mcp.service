@@ -1,0 +1,16 @@
+[Unit]
+Description=Obsidian Vault MCP Server (vault-mcp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/services/vault-mcp
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=%h/.config/vault-mcp/env
+ExecStart=%h/.local/bin/uv run --project %h/services/vault-mcp vault-mcp
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
