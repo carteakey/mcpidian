@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="mcpidian logo" width="180" />
+</p>
+
 # mcpidian
 
 Generalized git-backed Obsidian & Quartz vault MCP server using [FastMCP](https://gofastmcp.com/) (Streamable HTTP + stdio). Extracted from Forge MCP so a single package can expose any Obsidian or Quartz vault — including vaults stored in a subdirectory of an existing Git repository (e.g., `homelabbr/wiki`).
