@@ -1,7 +1,7 @@
 [project]
-name = "vault-mcp"
+name = "mcpidian"
 version = "0.1.0"
-description = "Generalized git-backed Obsidian vault MCP server (FastMCP Streamable HTTP and stdio)"
+description = "Generalized git-backed Obsidian & Quartz vault MCP server (FastMCP Streamable HTTP and stdio)"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -16,11 +16,11 @@ dev = [
 ]
 
 [project.scripts]
-vault-mcp = "vault_mcp.server:main"
+mcpidian = "mcpidian.server:main"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/vault_mcp"]
+packages = ["src/mcpidian"]

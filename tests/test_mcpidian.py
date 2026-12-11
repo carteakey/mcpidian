@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from vault_mcp.server import Settings, create_server, parse_tokens
+from mcpidian.server import Settings, create_server, parse_tokens
 
 
 def _git(cwd: Path, *args: str) -> str:

@@ -1,4 +1,4 @@
-"""Module entrypoint for `python -m vault_mcp`."""
+"""Module entrypoint for `python -m mcpidian`."""
 
 from .server import main
 

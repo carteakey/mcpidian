@@ -1,4 +1,4 @@
-"""Generalized git-backed Obsidian vault MCP server."""
+"""mcpidian: generalized git-backed Obsidian & Quartz vault MCP server."""
 
 from .server import Settings, create_server, main
 

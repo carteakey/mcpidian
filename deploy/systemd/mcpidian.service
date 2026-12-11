@@ -1,14 +1,14 @@
 [Unit]
-Description=Obsidian Vault MCP Server (vault-mcp)
+Description=Obsidian & Quartz Vault MCP Server (mcpidian)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/services/vault-mcp
+WorkingDirectory=%h/services/mcpidian
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-EnvironmentFile=%h/.config/vault-mcp/env
-ExecStart=%h/.local/bin/uv run --project %h/services/vault-mcp vault-mcp
+EnvironmentFile=%h/.config/mcpidian/env
+ExecStart=%h/.local/bin/uv run --project %h/services/mcpidian mcpidian
 Restart=on-failure
 RestartSec=5
 

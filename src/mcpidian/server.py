@@ -1,7 +1,7 @@
-"""Generalized git-backed Obsidian vault MCP server.
+"""mcpidian: generalized git-backed Obsidian & Quartz vault MCP server.
 
-Runs against any Obsidian vault directory (`VAULT_ROOT`), including vaults nested
-inside a larger git repository (e.g. `homelabbr/wiki/`). Reads optionally pull
+Runs against any Obsidian/Quartz vault directory (`MCPIDIAN_ROOT`), including vaults
+nested inside a larger git repository (e.g. `homelabbr/wiki/`). Reads optionally pull
 (throttled), writes optionally pull --rebase, commit, and push.
 """
 from __future__ import annotations
@@ -22,14 +22,11 @@ from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.server.dependencies import get_access_token
 
 
-def _env(primary: str, fallback: str | None = None, default: str = "") -> str:
-    val = os.environ.get(primary)
-    if val is not None and val != "":
-        return val
-    if fallback:
-        fb = os.environ.get(fallback)
-        if fb is not None and fb != "":
-            return fb
+def _env(*names: str, default: str = "") -> str:
+    for name in names:
+        val = os.environ.get(name)
+        if val is not None and val != "":
+            return val
     return default
 
 
@@ -90,27 +87,32 @@ class Settings:
     @classmethod
     def from_env(cls, overrides: dict | None = None) -> Settings:
         ov = {k: v for k, v in (overrides or {}).items() if v is not None}
-        name = ov.get("name") or _env("VAULT_NAME", default="vault")
-        root = Path(ov.get("root") or _env("VAULT_ROOT", "FORGE_ROOT", str(Path.cwd()))).resolve()
-        host = ov.get("host") or _env("VAULT_HOST", "FORGE_HOST", "127.0.0.1")
-        port = int(ov.get("port") or _env("VAULT_PORT", "FORGE_PORT", "8790"))
-        http_path = ov.get("http_path") or _env("VAULT_HTTP_PATH", default="/mcp")
-        allowed_raw = _env("VAULT_ALLOWED_HOSTS", "FORGE_ALLOWED_HOSTS", "")
+        name = ov.get("name") or _env("MCPIDIAN_NAME", "VAULT_NAME", default="vault")
+        root = Path(ov.get("root") or _env("MCPIDIAN_ROOT", "VAULT_ROOT", "FORGE_ROOT", default=str(Path.cwd()))).resolve()
+        host = ov.get("host") or _env("MCPIDIAN_HOST", "VAULT_HOST", "FORGE_HOST", default="127.0.0.1")
+        port = int(ov.get("port") or _env("MCPIDIAN_PORT", "VAULT_PORT", "FORGE_PORT", default="8790"))
+        http_path = ov.get("http_path") or _env("MCPIDIAN_HTTP_PATH", "VAULT_HTTP_PATH", default="/mcp")
+        allowed_raw = _env("MCPIDIAN_ALLOWED_HOSTS", "VAULT_ALLOWED_HOSTS", "FORGE_ALLOWED_HOSTS", default="")
         allowed_hosts = [h.strip() for h in allowed_raw.split(",") if h.strip()]
-        blocked_raw = _env("VAULT_BLOCKED_TOP", default=".git,.obsidian,tools,.agents,.claude")
-        readonly_raw = _env("VAULT_READONLY_TOP", default="")
-        writable_raw = _env("VAULT_WRITABLE_EXT", default=".md,.base,.canvas")
-        push = _env("VAULT_PUSH", "FORGE_PUSH", "1") != "0"
-        pull_seconds = float(_env("VAULT_PULL_SECONDS", "FORGE_PULL_SECONDS", "60"))
-        allow_no_auth = _env("VAULT_ALLOW_NO_AUTH", "FORGE_ALLOW_NO_AUTH", "0") not in ("0", "", "false", "False")
-        git_mode = _env("VAULT_GIT", default="auto").lower()
+        blocked_raw = _env("MCPIDIAN_BLOCKED_TOP", "VAULT_BLOCKED_TOP", default=".git,.obsidian,tools,.agents,.claude")
+        readonly_raw = _env("MCPIDIAN_READONLY_TOP", "VAULT_READONLY_TOP", default="")
+        writable_raw = _env("MCPIDIAN_WRITABLE_EXT", "VAULT_WRITABLE_EXT", default=".md,.base,.canvas")
+        push = _env("MCPIDIAN_PUSH", "VAULT_PUSH", "FORGE_PUSH", default="1") != "0"
+        pull_seconds = float(_env("MCPIDIAN_PULL_SECONDS", "VAULT_PULL_SECONDS", "FORGE_PULL_SECONDS", default="60"))
+        allow_no_auth = _env("MCPIDIAN_ALLOW_NO_AUTH", "VAULT_ALLOW_NO_AUTH", "FORGE_ALLOW_NO_AUTH", default="0") not in (
+            "0",
+            "",
+            "false",
+            "False",
+        )
+        git_mode = _env("MCPIDIAN_GIT", "VAULT_GIT", default="auto").lower()
 
         return cls(
             name=name,
             root=root,
-            description=_env("VAULT_DESCRIPTION", default=""),
-            instructions_file=_env("VAULT_INSTRUCTIONS_FILE", default="AGENTS.md"),
-            tokens_raw=_env("VAULT_TOKENS", "FORGE_TOKENS", ""),
+            description=_env("MCPIDIAN_DESCRIPTION", "VAULT_DESCRIPTION", default=""),
+            instructions_file=_env("MCPIDIAN_INSTRUCTIONS_FILE", "VAULT_INSTRUCTIONS_FILE", default="AGENTS.md"),
+            tokens_raw=_env("MCPIDIAN_TOKENS", "VAULT_TOKENS", "FORGE_TOKENS", default=""),
             host=host,
             port=port,
             http_path=http_path,
@@ -126,7 +128,7 @@ class Settings:
 
 
 def _detect_git(root: Path, git_mode: str) -> bool:
-    if git_mode == "0" or git_mode == "false":
+    if git_mode in ("0", "false"):
         return False
     r = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
@@ -297,8 +299,7 @@ def create_server(settings: Settings) -> FastMCP:
     )
 
     def _ripgrep_fallback(query_str: str, base_dir: Path, limit: int, regex: bool) -> str:
-        flags = re.IGNORECASE if not regex else re.IGNORECASE
-        pattern = re.compile(query_str if regex else re.escape(query_str), flags)
+        pattern = re.compile(query_str if regex else re.escape(query_str), re.IGNORECASE)
         out: list[str] = []
         for p in sorted(base_dir.rglob("*")):
             if not p.is_file() or p.suffix.lower() not in {".md", ".base"}:
@@ -482,7 +483,7 @@ def create_server(settings: Settings) -> FastMCP:
     def recent(limit: int = 20) -> str:
         """Recently changed notes from git history: commit, date, author, message and files."""
         if not git_enabled:
-            return "git history unavailable (VAULT_GIT=0 or not a git repository)"
+            return "git history unavailable (MCPIDIAN_GIT=0 or not a git repository)"
         with lock:
             pull()
         out = git(
@@ -500,13 +501,13 @@ def create_server(settings: Settings) -> FastMCP:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Generalized git-backed Obsidian vault MCP server.")
+    parser = argparse.ArgumentParser(description="mcpidian: generalized git-backed Obsidian & Quartz vault MCP server.")
     parser.add_argument("--transport", choices=["http", "stdio"], default="http")
-    parser.add_argument("--root", help="Path to vault root (overrides VAULT_ROOT)")
-    parser.add_argument("--name", help="Server name (overrides VAULT_NAME)")
-    parser.add_argument("--host", help="Bind host for HTTP transport (overrides VAULT_HOST)")
-    parser.add_argument("--port", type=int, help="Bind port for HTTP transport (overrides VAULT_PORT)")
-    parser.add_argument("--path", dest="http_path", help="HTTP path (overrides VAULT_HTTP_PATH)")
+    parser.add_argument("--root", help="Path to vault root (overrides MCPIDIAN_ROOT / VAULT_ROOT)")
+    parser.add_argument("--name", help="Server name (overrides MCPIDIAN_NAME / VAULT_NAME)")
+    parser.add_argument("--host", help="Bind host for HTTP transport (overrides MCPIDIAN_HOST)")
+    parser.add_argument("--port", type=int, help="Bind port for HTTP transport (overrides MCPIDIAN_PORT)")
+    parser.add_argument("--path", dest="http_path", help="HTTP path (overrides MCPIDIAN_HTTP_PATH)")
     args = parser.parse_args(argv)
 
     settings = Settings.from_env(
@@ -526,9 +527,9 @@ def main(argv: list[str] | None = None) -> int:
 
     tokens = parse_tokens(settings.tokens_raw, settings.name)
     if not tokens and settings.host not in ("127.0.0.1", "localhost"):
-        raise SystemExit("Refusing to bind beyond localhost without VAULT_TOKENS.")
+        raise SystemExit("Refusing to bind beyond localhost without MCPIDIAN_TOKENS.")
     if not tokens and not settings.allow_no_auth:
-        raise SystemExit("Set VAULT_TOKENS (name:token:rw|ro), or VAULT_ALLOW_NO_AUTH=1 for local testing.")
+        raise SystemExit("Set MCPIDIAN_TOKENS (name:token:rw|ro), or MCPIDIAN_ALLOW_NO_AUTH=1 for local testing.")
 
     import uvicorn
 
