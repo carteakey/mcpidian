@@ -11,8 +11,6 @@ import json
 import os
 import re
 import subprocess
-import threading
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,6 +18,8 @@ import yaml
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.server.dependencies import get_access_token
+
+from .repository import VaultRepository
 
 
 def _env(*names: str, default: str = "") -> str:
@@ -127,18 +127,6 @@ class Settings:
         )
 
 
-def _detect_git(root: Path, git_mode: str) -> bool:
-    if git_mode in ("0", "false"):
-        return False
-    r = subprocess.run(
-        ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    return r.returncode == 0 and r.stdout.strip() == "true"
-
-
 def split_frontmatter(text: str) -> tuple[dict, str]:
     if text.startswith("---\n"):
         end = text.find("\n---", 4)
@@ -179,82 +167,16 @@ def edit_frontmatter(text: str, changes: dict) -> str:
 
 def create_server(settings: Settings) -> FastMCP:
     root = settings.root
-    git_enabled = _detect_git(root, settings.git_mode)
+    vault = VaultRepository(settings)
     tokens = parse_tokens(settings.tokens_raw, settings.name)
     read_scope = f"{settings.name}:read"
     write_scope = f"{settings.name}:write"
-    commit_prefix = f"{settings.name}-mcp"
-
-    lock = threading.Lock()
-    last_pull = 0.0
-
-    def git(*args: str, check: bool = True) -> str:
-        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=120)
-        if check and r.returncode != 0:
-            raise RuntimeError(f"git {' '.join(args)} failed: {r.stderr.strip() or r.stdout.strip()}")
-        return r.stdout
-
-    def has_remote() -> bool:
-        return git_enabled and bool(git("remote", check=False).strip())
-
-    def pull(force: bool = False) -> None:
-        nonlocal last_pull
-        if not git_enabled or not has_remote():
-            return
-        if not force and time.time() - last_pull < settings.pull_seconds:
-            return
-        git("pull", "--rebase", "--quiet")
-        last_pull = time.time()
-
-    def commit_and_push(paths: list[str], message: str, who: str) -> str:
-        if not git_enabled:
-            return "saved (no git)"
-        git("add", "--", *paths)
-        if not git("diff", "--cached", "--name-only", "--", ".").strip():
-            return "no changes"
-        git("commit", "--quiet", "-m", f"{commit_prefix}: {message}\n\nVia {settings.name} MCP ({who}).")
-        sha = git("rev-parse", "--short", "HEAD").strip()
-        if settings.push and has_remote():
-            r = None
-            for _ in range(2):
-                r = subprocess.run(["git", "-C", str(root), "push", "--quiet"], capture_output=True, text=True, timeout=120)
-                if r.returncode == 0:
-                    return sha
-                rb = subprocess.run(
-                    ["git", "-C", str(root), "pull", "--rebase", "--quiet"],
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                )
-                if rb.returncode != 0:
-                    git("rebase", "--abort", check=False)
-                    git("reset", "--hard", "--quiet", "@{u}")
-                    raise RuntimeError(
-                        "Conflict with a newer change to the same note. Nothing was saved; read the note again and retry."
-                    )
-            stderr = r.stderr.strip() if r else "unknown error"
-            raise RuntimeError(f"push failed: {stderr}")
-        return sha
-
-    def resolve(rel: str, *, for_write: bool = False) -> Path:
-        rel = (rel or "").strip().lstrip("/")
-        p = (root / rel).resolve()
-        if p != root and root not in p.parents:
-            raise ValueError("path is outside the vault")
-        parts = p.relative_to(root).parts
-        if parts and parts[0] in settings.blocked_top and (for_write or parts[0] == ".git"):
-            raise ValueError(f"{parts[0]}/ is not {'writable' if for_write else 'readable'} through the MCP")
-        if for_write and parts and parts[0] in settings.readonly_top:
-            raise ValueError(f"{parts[0]}/ is read-only through the MCP")
-        if for_write and p.suffix.lower() not in settings.writable_ext:
-            raise ValueError(f"only {sorted(settings.writable_ext)} files can be written")
-        return p
 
     def relpath(p: Path) -> str:
         return str(p.relative_to(root))
 
     def notes(folder: str = "") -> list[Path]:
-        base = resolve(folder)
+        base = vault.resolve(folder)
         return sorted(
             p
             for p in base.rglob("*.md")
@@ -276,7 +198,7 @@ def create_server(settings: Settings) -> FastMCP:
     def build_instructions() -> str:
         if settings.description:
             preamble = settings.description.strip()
-        elif git_enabled:
+        elif vault.git_enabled:
             preamble = (
                 f"{settings.name} is an Obsidian vault in git. Paths are relative to the vault root. "
                 "Every write is a git commit. Follow the operating guide below."
@@ -326,71 +248,68 @@ def create_server(settings: Settings) -> FastMCP:
     def search(query: str, path: str = "", limit: int = 30, regex: bool = False) -> str:
         """Full-text search over vault notes (case-insensitive). Returns `path:line: text` matches.
         `path` restricts the search to a folder, e.g. "projects/tokemon". Set `regex` for a regular expression."""
-        with lock:
-            pull()
-        target_dir = resolve(path)
-        base = relpath(target_dir) if path.strip("/ ") else ""
-        if not git_enabled:
-            return _ripgrep_fallback(query, target_dir, limit, regex)
+        with vault.reading():
+            target_dir = vault.resolve(path)
+            base = relpath(target_dir) if path.strip("/ ") else ""
+            if not vault.git_enabled:
+                return _ripgrep_fallback(query, target_dir, limit, regex)
 
-        prefix = f"{base}/" if base else ""
-        excludes = [f":(exclude){entry}" for entry in sorted(settings.blocked_top) if entry != ".git"]
-        cmd = [
-            "git",
-            "-C",
-            str(root),
-            "grep",
-            "-n",
-            "-I",
-            "-i",
-            "-m",
-            "5",
-            "-F" if not regex else "-E",
-            "-e",
-            query,
-            "--",
-            f"{prefix}*.md",
-            f"{prefix}*.base",
-            *excludes,
-        ]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        if r.returncode not in (0, 1):
-            raise RuntimeError(r.stderr.strip())
-        out = []
-        for line in r.stdout.splitlines()[:limit]:
-            file, _, rest = line.partition(":")
-            num, _, text = rest.partition(":")
-            out.append(f"{file}:{num}: {text.strip()[:240]}")
-        return "\n".join(out) or "no matches"
+            prefix = f"{base}/" if base else ""
+            excludes = [f":(exclude){entry}" for entry in sorted(settings.blocked_top) if entry != ".git"]
+            cmd = [
+                "git",
+                "-C",
+                str(root),
+                "grep",
+                "-n",
+                "-I",
+                "-i",
+                "-m",
+                "5",
+                "-F" if not regex else "-E",
+                "-e",
+                query,
+                "--",
+                f"{prefix}*.md",
+                f"{prefix}*.base",
+                *excludes,
+            ]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if r.returncode not in (0, 1):
+                raise RuntimeError(r.stderr.strip())
+            out = []
+            for line in r.stdout.splitlines()[:limit]:
+                file, _, rest = line.partition(":")
+                num, _, text = rest.partition(":")
+                out.append(f"{file}:{num}: {text.strip()[:240]}")
+            return "\n".join(out) or "no matches"
 
     @mcp.tool
     def read(path: str) -> str:
         """Read a note (or .base / text attachment) by its vault-relative path, e.g. "wiki/home.md" or "projects/Muninn.md"."""
-        with lock:
-            pull()
-        p = resolve(path)
-        if not p.is_file():
-            raise FileNotFoundError(path)
-        if p.suffix.lower() not in settings.text_ext:
-            return f"{path} is a binary attachment ({p.stat().st_size} bytes); open it in Obsidian or the web UI."
-        return p.read_text()
+        with vault.reading():
+            p = vault.resolve(path)
+            if not p.is_file():
+                raise FileNotFoundError(path)
+            if p.suffix.lower() not in settings.text_ext:
+                return f"{path} is a binary attachment ({p.stat().st_size} bytes); open it in Obsidian or the web UI."
+            return p.read_text()
 
     @mcp.tool
     def list_notes(path: str = "", depth: int = 2) -> str:
         """List folders and notes under `path` (vault root by default), up to `depth` levels."""
-        with lock:
-            pull()
-        base = resolve(path)
-        lines = []
-        for p in sorted(base.rglob("*")):
-            rel = p.relative_to(base)
-            if len(rel.parts) > depth or any(
-                part in settings.blocked_top or part.startswith(".") for part in p.relative_to(root).parts
-            ):
-                continue
-            if p.is_dir() or p.suffix.lower() in settings.writable_ext:
-                lines.append("  " * (len(rel.parts) - 1) + rel.name + ("/" if p.is_dir() else ""))
-        return "\n".join(lines) or "empty"
+        with vault.reading():
+            base = vault.resolve(path)
+            lines = []
+            for p in sorted(base.rglob("*")):
+                rel = p.relative_to(base)
+                if len(rel.parts) > depth or any(
+                    part in settings.blocked_top or part.startswith(".") for part in p.relative_to(root).parts
+                ):
+                    continue
+                if p.is_dir() or p.suffix.lower() in settings.writable_ext:
+                    lines.append("  " * (len(rel.parts) - 1) + rel.name + ("/" if p.is_dir() else ""))
+            return "\n".join(lines) or "empty"
 
     @mcp.tool
     def query(
@@ -403,99 +322,76 @@ def create_server(settings: Settings) -> FastMCP:
         `where` maps property -> value. A value starting with "!" means not-equal; a list means any-of; "*" means present.
         Example: where={"type": "service", "state": "active"}, fields=["machine", "tailscale_url"].
         Returns JSON rows with the note path plus the requested fields (all properties if `fields` is omitted)."""
-        with lock:
-            pull()
-        where = where or {}
+        with vault.reading():
+            where = where or {}
 
-        def match(props: dict) -> bool:
-            for k, want in where.items():
-                have = props.get(k)
-                vals = have if isinstance(have, list) else [have]
-                sval = [str(v) if v is not None else None for v in vals]
-                if want == "*":
-                    if have in (None, "", []):
+            def match(props: dict) -> bool:
+                for k, want in where.items():
+                    have = props.get(k)
+                    vals = have if isinstance(have, list) else [have]
+                    sval = [str(v) if v is not None else None for v in vals]
+                    if want == "*":
+                        if have in (None, "", []):
+                            return False
+                    elif isinstance(want, list):
+                        if not set(map(str, want)) & set(filter(None, sval)):
+                            return False
+                    elif isinstance(want, str) and want.startswith("!"):
+                        if want[1:] in sval:
+                            return False
+                    elif str(want) not in sval:
                         return False
-                elif isinstance(want, list):
-                    if not set(map(str, want)) & set(filter(None, sval)):
-                        return False
-                elif isinstance(want, str) and want.startswith("!"):
-                    if want[1:] in sval:
-                        return False
-                elif str(want) not in sval:
-                    return False
-            return True
+                return True
 
-        rows = []
-        for p in notes(folder):
-            props, _ = split_frontmatter(p.read_text())
-            if props and match(props):
-                row: dict[str, object] = {"path": relpath(p)}
-                row.update({f: props.get(f) for f in fields} if fields else props)
-                rows.append(row)
-                if len(rows) >= limit:
-                    break
-        return json.dumps(rows, default=str, ensure_ascii=False, indent=1)
+            rows = []
+            for p in notes(folder):
+                props, _ = split_frontmatter(p.read_text())
+                if props and match(props):
+                    row: dict[str, object] = {"path": relpath(p)}
+                    row.update({f: props.get(f) for f in fields} if fields else props)
+                    rows.append(row)
+                    if len(rows) >= limit:
+                        break
+            return json.dumps(rows, default=str, ensure_ascii=False, indent=1)
 
     @mcp.tool
     def write(path: str, content: str, message: str) -> str:
         """Create or replace a note, then commit and push. `message` is a short commit message.
         Prefer `patch` or `set_properties` for small edits."""
-        who = require_write()
-        with lock:
-            pull(force=True)
-            p = resolve(path, for_write=True)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content if content.endswith("\n") else content + "\n")
-            sha = commit_and_push([relpath(p)], message, who)
-        return f"saved {relpath(p)} ({sha})"
+        text = content if content.endswith("\n") else content + "\n"
+        name, sha = vault.edit(path, lambda _: text, message, require_write())
+        return f"saved {name} ({sha})"
 
     @mcp.tool
     def patch(path: str, find: str, replace: str, message: str) -> str:
         """Replace one exact occurrence of `find` with `replace` in a note, then commit and push.
         Fails if `find` is missing or appears more than once."""
-        who = require_write()
-        with lock:
-            pull(force=True)
-            p = resolve(path, for_write=True)
+        def apply(p: Path) -> str:
             text = p.read_text()
             n = text.count(find)
             if n != 1:
                 raise ValueError(f"`find` matched {n} times; it must match exactly once")
-            p.write_text(text.replace(find, replace, 1))
-            sha = commit_and_push([relpath(p)], message, who)
-        return f"patched {relpath(p)} ({sha})"
+            return text.replace(find, replace, 1)
+
+        name, sha = vault.edit(path, apply, message, require_write())
+        return f"patched {name} ({sha})"
 
     @mcp.tool
     def set_properties(path: str, properties: dict, message: str) -> str:
         """Update frontmatter properties of a note (e.g. {"status": "running", "last_reviewed": "2026-12-11"}),
         then commit and push. A null value removes the property. The note body is unchanged."""
-        who = require_write()
-        with lock:
-            pull(force=True)
-            p = resolve(path, for_write=True)
+        def apply(p: Path) -> str:
             if p.suffix.lower() != ".md" or not p.exists():
                 raise FileNotFoundError(path)
-            p.write_text(edit_frontmatter(p.read_text(), properties))
-            sha = commit_and_push([relpath(p)], message, who)
-        return f"updated {relpath(p)} ({sha})"
+            return edit_frontmatter(p.read_text(), properties)
+
+        name, sha = vault.edit(path, apply, message, require_write())
+        return f"updated {name} ({sha})"
 
     @mcp.tool
     def recent(limit: int = 20) -> str:
         """Recently changed notes from git history: commit, date, author, message and files."""
-        if not git_enabled:
-            return "git history unavailable (MCPIDIAN_GIT=0 or not a git repository)"
-        with lock:
-            pull()
-        out = git(
-            "log",
-            f"-{max(1, min(limit, 200))}",
-            "--date=short",
-            "--name-only",
-            "--format=%n%h %ad %an: %s",
-            "--",
-            ".",
-        )
-        return out.strip() or "no commits touching this vault"
+        return vault.recent(limit)
 
     return mcp
 

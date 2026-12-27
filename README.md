@@ -19,7 +19,15 @@ Generalized git-backed Obsidian & Quartz vault MCP server using [FastMCP](https:
 | `set_properties` | write | Surgical YAML frontmatter updates without touching the note body |
 | `recent` | read | Recent git commits touching `MCPIDIAN_ROOT` |
 
-Every write pulls `--rebase`, commits as `<MCPIDIAN_NAME>-mcp: <message>` (with `Via <MCPIDIAN_NAME> MCP (<client>).`), and pushes. On a push conflict it retries once with `pull --rebase`; if rebase conflicts, it aborts and resets cleanly so nothing half-merged is saved.
+## Vault access and Git sync
+
+The MCP tools handle permissions and note transformations. `VaultRepository` serializes reads and edits within one server instance. A read holds the lock through the entire operation, so a long search can delay writes. Use a dedicated checkout because the lock cannot coordinate other processes.
+
+With a remote configured, each edit pulls with `--rebase` before resolving the path and computing the new content. Reads refresh at most once per `MCPIDIAN_PULL_SECONDS`. Git can refuse a pull if the checkout has uncommitted work.
+
+Each changed note gets its own commit as `<MCPIDIAN_NAME>-mcp: <message>` with `Via <MCPIDIAN_NAME> MCP (<client>).` Unrelated staged files stay staged. A push publishes the branch, including any earlier local commits. After a failed push, the server pulls with rebase and retries once. The returned commit ID reflects the final local HEAD.
+
+If a rebase conflicts, the server aborts the rebase it started and keeps the local commits. Inspect `git status` and `git log`, reconcile the branch with its upstream, and push before repeating the edit. An unchanged note does not trigger a push.
 
 ## Configuration
 

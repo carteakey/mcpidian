@@ -147,3 +147,96 @@ def test_subdirectory_vault_isolation_and_readonly_top(tmp_path: Path):
         _call(mcp, "write", path=".obsidian/evil.md", content="x", message="bad")
     with pytest.raises(ValueError, match="only"):
         _call(mcp, "write", path="wiki/script.py", content="print(1)", message="bad")
+
+
+def test_note_commits_leave_unrelated_index_entries_alone(tmp_path: Path):
+    _init_repo(tmp_path)
+    wiki = tmp_path / "wiki"
+    wiki.mkdir()
+    (wiki / "note.md").write_text("original\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "initial")
+    for name in ("outside.md", "wiki/draft.md", "wiki/1.md"):
+        (tmp_path / name).write_text("draft\n")
+    _git(tmp_path, "add", ".")
+    staged = _git(tmp_path, "diff", "--cached")
+    mcp = create_server(Settings(root=wiki))
+    result = _call(mcp, "write", path="note.md", content="original", message="noop")
+    assert "no changes" in result
+    _call(mcp, "write", path="[1].md", content="new", message="literal name")
+    assert _git(tmp_path, "show", "--format=", "--name-only", "HEAD") == "wiki/[1].md"
+    assert _git(tmp_path, "diff", "--cached") == staged
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_push_race(tmp_path: Path, conflict: bool):
+    remote = tmp_path / "remote.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(remote))
+    local = tmp_path / "local"
+    local.mkdir()
+    _init_repo(local)
+    (local / "note.md").write_text("original\n")
+    _git(local, "add", ".")
+    _git(local, "commit", "-m", "initial")
+    _git(local, "remote", "add", "origin", str(remote))
+    _git(local, "push", "-u", "origin", "main")
+
+    # A second writer publishes after the MCP commit but before its first push.
+    peer = tmp_path / "peer"
+    _git(tmp_path, "clone", str(remote), str(peer))
+    (peer / ("note.md" if conflict else "other.md")).write_text("peer\n")
+    _git(peer, "add", ".")
+    _git(peer, "-c", "user.name=Peer", "-c", "user.email=peer@example.com", "commit", "-m", "peer")
+    _git(local, "commit", "--allow-empty", "-m", "unpublished work")
+    prior = _git(local, "rev-parse", "HEAD")
+    hook = local / ".git/hooks/post-commit"
+    hook.write_text('#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ngit -C ../peer push origin main\n')
+    hook.chmod(0o755)
+
+    mcp = create_server(Settings(root=local))
+    if conflict:
+        with pytest.raises(RuntimeError, match="local commit"):
+            _call(mcp, "write", path="note.md", content="mine", message="edit")
+        assert _git(local, "rev-parse", "HEAD^") == prior
+        assert _git(local, "status", "--porcelain") == ""
+        assert _git(local, "branch", "--show-current") == "main"
+        assert _git(remote, "show", "main:note.md") == "peer"
+    else:
+        result = _call(mcp, "write", path="note.md", content="mine", message="edit")
+        assert _git(remote, "rev-parse", "--short", "main") in result
+        assert (local / "other.md").read_text() == "peer\n"
+    assert (local / "note.md").read_text() == "mine\n"
+
+
+def test_disabled_git_leaves_existing_repo_untouched(tmp_path: Path):
+    _init_repo(tmp_path)
+    mcp = create_server(Settings(root=tmp_path, git_mode="0"))
+    result = _call(mcp, "write", path="dir/a.md", content="first", message="create")
+    assert "no git" in result
+    _call(mcp, "patch", path="dir/a.md", find="first", replace="second", message="edit")
+    assert _call(mcp, "read", path="dir/a.md") == "second\n"
+    assert _git(tmp_path, "status", "--porcelain", "-uall") == "?? dir/a.md"
+
+
+def test_existing_rebase_is_left_to_its_owner(tmp_path: Path):
+    _init_repo(tmp_path)
+    _git(tmp_path, "remote", "add", "origin", str(tmp_path / "unused.git"))
+    note = tmp_path / "note.md"
+    note.write_text("base\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+    _git(tmp_path, "checkout", "-b", "topic")
+    note.write_text("topic\n")
+    _git(tmp_path, "commit", "-am", "topic")
+    _git(tmp_path, "checkout", "main")
+    note.write_text("main\n")
+    _git(tmp_path, "commit", "-am", "main")
+    with pytest.raises(subprocess.CalledProcessError):
+        _git(tmp_path, "rebase", "main", "topic")
+    conflicts = _git(tmp_path, "ls-files", "--unmerged")
+    assert conflicts
+    mcp = create_server(Settings(root=tmp_path))
+    with pytest.raises(RuntimeError, match="already in progress"):
+        _call(mcp, "write", path="note.md", content="overwrite", message="edit")
+    assert _git(tmp_path, "ls-files", "--unmerged") == conflicts
+    _git(tmp_path, "rebase", "--abort")
